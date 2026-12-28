@@ -464,8 +464,11 @@ How names get to apps:
 - A function that returns `some View` also needs the descriptor of its result type exported (`...QOMQ`), or apps get NULL for the type.
   `build_mobile.py` stops when one is missing.
 - `shims/mobile/forced.txt` lists names iOS 16 has as well, but where apps have to get ours: `Binding`'s dynamic member (paths in an
-  Observable object held by `@State`), `Tab` (iOS 16.7 has a private one with another meaning), `Label(_:systemImage:)`, and
-  `ShapeStyle._apply(to:)`. Inside the library, jumps in `shims/mobile/*.c` lead to Apple's.
+  Observable object held by `@State`), `Tab` (iOS 16.7 has a private one with another meaning), `Label(_:systemImage:)`,
+  `ShapeStyle._apply(to:)`, and `ListSectionSpacing` with `listSectionSpacing(_:)`. iOS 16 has a private type of that name, one byte in
+  size and without `custom(_:)`, the trait key and the environment value. With the type from there and the rest from here, the modifier
+  filled less than the app had laid out for it, and SwiftUI took what was left in memory for a key path (ChatGPT's list of Codex tasks).
+  Inside the library, jumps in `shims/mobile/*.c` lead to Apple's.
 - The compiler drops a conformance that the SDK already declares for Apple's type. `shims/missing/borrowed` declares it for a type of
   our own with the same layout, and the build writes Apple's type into the record.
 - `#available(iOS 17, *)` is false inside the library. Never use it there.
