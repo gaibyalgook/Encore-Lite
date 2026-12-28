@@ -396,6 +396,10 @@ Answering a call with zero is wrong for a function that is given work to run: th
 (`shims/missing/runtime/StartOnMainActor.swift`). When a button or field does nothing, look for the call with
 `/private/var/tmp/encore-log-missing`.
 
+The same goes for a modifier that is given a body. `animation(_:body:)` and `transaction(_:body:)` returned the view as it
+was, so nothing the body put around it showed: ChatGPT keeps two rows of buttons in the message box of Codex, hides one with
+`opacity` in such a body, and both were drawn over each other (`shims/missing/swiftui/AnimatorModifiers.swift`).
+
 ## The environment, child controllers and linked-on behavior
 
 Found with SoundCloud, which crashed seconds after launch and could not open a screen:

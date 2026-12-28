@@ -37,6 +37,7 @@ CLIENTS = {'control-widget': 'widgets/ControlWidget.swift',
            'set-attributes': 'mobile/SetAttributes.swift',
            'url-parts': 'mobile/URLParts.swift', 'system-url-parts': 'mobile/URLParts.swift',
            'margins': 'mobile/ContentMargins.swift', 'list-spacing': 'mobile/ListSpacing.swift',
+           'animated-body': 'mobile/AnimatedBody.swift',
            'plots': 'mobile/Plots.swift', 'sync-engine': 'mobile/SyncEngine.swift', 'shortcuts': 'intents/Shortcuts.swift'}
 
 
@@ -51,7 +52,7 @@ def build(work, name, sdk, symbols, link):
     if name == 'older-section':
         cc[cc.index('arm64-apple-ios18.0-macabi')] = 'arm64-apple-ios16.3-macabi'
     if name in ('control-widget', 'hosting-layout', 'update-link', 'controls', 'weak-controls', 'intent-widget', 'lazy-lifetime', 'anchors', 'observed', 'visibility', 'scroll', 'animation', 'scene', 'traits', 'section',
-                'encore-section', 'older-section', 'weak-configuration', 'plots', 'margins', 'list-spacing'):
+                'encore-section', 'older-section', 'weak-configuration', 'plots', 'margins', 'list-spacing', 'animated-body'):
         support = sdk / 'System/iOSSupport'
         cc += ['-F', support / 'System/Library/Frameworks', '-I', support / 'usr/include']
     if name == 'weak-configuration':
