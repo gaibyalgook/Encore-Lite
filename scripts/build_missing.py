@@ -314,7 +314,7 @@ def compile_objects(work, modern=False, ios15=False):
             sw('EncoreLineHeight', [compat / 'LineHeight26.swift'], 'line-height.o', 'CoreText', extra=checks_off + noauto + ['-suppress-warnings', '-enable-experimental-feature', 'ModuleSelector'])
             for name, source, abi in (('EncoreRoles26', 'swiftui/Roles26.swift', None), ('EncoreCorners', 'uikit/Corners26.swift', 'UIKit'),
                                       ('EncoreSpeech', 'frameworks/Speech26.swift', 'Speech'), ('EncoreIntents26', 'frameworks/Intents26.swift', 'AppIntents'),
-                                      ('EncoreSwift26', compat / 'Swift26.swift', 'Swift'), ('EncoreSmall26', compat / 'Small26.swift', None)):
+                                      ('EncoreSwift26', compat / 'Swift26.swift', 'Swift'), ('EncoreStoreKit26', compat / 'StoreKit26.swift', 'StoreKit'), ('EncoreSmall26', compat / 'Small26.swift', None)):
                 sw(name, [source], name + '.o', abi, extra=checks_off + noauto + ['-suppress-warnings', '-Xfrontend', '-disable-cross-import-overlays'])
             c(compat / 'System26.m')
             def enumerated():
