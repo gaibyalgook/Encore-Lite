@@ -1,0 +1,257 @@
+name: Build Encore-Lite (PR #161 + PR #183)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Debian package version'
+        required: false
+        default: '0.6.5+pr161.183'
+
+permissions:
+  contents: read
+
+env:
+  DEB_VERSION: ${{ inputs.version || '0.6.5+pr161.183' }}
+
+jobs:
+  build-ios16:
+    name: Build iOS 16 EncoreApps16.dylib
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Inspect runner toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcode-select -p
+          xcodebuild -version
+          xcrun --show-sdk-path
+          xcrun --show-sdk-version
+          swift --version
+          df -h
+
+      - name: Install dependencies (opus, ldid, numpy)
+        run: |
+          brew install opus ldid
+          echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet numpy
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Extract iOS 16.7 (20H19) declarations
+        run: bash scripts/ios15_baseline.sh 20H19
+
+      - name: Build EncoreApps16.dylib (iOS 16)
+        run: python3 scripts/build_lite.py --prepared
+
+      - name: Verify exports, zero lost symbols, and codesign
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, lzma, subprocess, tarfile, urllib.request
+          from pathlib import Path
+
+          lib = Path('build/mobile/EncoreApps16.dylib')
+          assert lib.is_file(), 'Missing built EncoreApps16.dylib'
+          subprocess.run(['codesign', '--verify', '--strict', str(lib)], check=True)
+          raw = lib.read_bytes()
+          assert b'/Users/' not in raw, 'Unexpected /Users/ path leaked into EncoreApps16.dylib'
+
+          exports = set(subprocess.check_output(['nm', '-gjU', str(lib)], text=True).splitlines())
+          print(f'Total iOS 16 exports: {len(exports)}, size: {len(raw)} bytes, sha256: {hashlib.sha256(raw).hexdigest()}')
+
+          # Exact symbols required by PR #161 and PR #183
+          required_exact = [
+              # PR #161 (ListSectionSpacing)
+              '_$s7SwiftUI18ListSectionSpacingVMa',
+              '_$s7SwiftUI18ListSectionSpacingVMn',
+              '_$s7SwiftUI18ListSectionSpacingVN',
+              '_$s7SwiftUI18ListSectionSpacingV7compactACvgZ',
+              '_$s7SwiftUI18ListSectionSpacingV7defaultACvgZ',
+              '_$s7SwiftUI4ViewPAAE18listSectionSpacingyQrAA04ListeF0VF',
+              '_$s7SwiftUI4ViewPAAE18listSectionSpacingyQrAA04ListeF0VFQOMQ',
+              # PR #183 (ToolbarDefaultItemKind.search + SerialExecutor.isIsolatingCurrentContext)
+              '_$s7SwiftUI22ToolbarDefaultItemKindV6searchACvgZ',
+              '_$sScf25isIsolatingCurrentContextSbSgyFTq',
+          ]
+          missing_exact = [s for s in required_exact if s not in exports]
+          assert not missing_exact, f'Missing required exact symbols: {missing_exact}'
+
+          required_patterns = [
+              # PR #161 (animation(_:body:) & transaction(_:body:))
+              '9animation_4body',
+              '11transaction_4body',
+              # PR #183 (StoreKit26 + Glass17 toolbar APIs)
+              '8StoreKit19InvalidRequestErrorV',
+              '7SwiftUI23ToolbarItemAxisBehaviorV',
+              '7SwiftUI29ToolbarItemVisibilityPriorityV',
+              '19toolbarVerticalEdge',
+              '12axisBehavior',
+              '18visibilityPriority',
+          ]
+          for pat in required_patterns:
+              hits = sorted(s for s in exports if pat in s)
+              assert hits, f'No exported symbols matching {pat!r}'
+              print(f'  pattern {pat!r}: {len(hits)} symbol(s), e.g. {hits[0]}')
+
+          # Download official 0.6.5 arm64 deb and verify compat_check.py lost == 0
+          deb_url = 'https://repo.px86.dev/debs/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb'
+          expected_sha = 'a4a3f9f18be49f53db31d6202fee887821b85d0be4febfe09fffdc48b48b355c'
+          deb_data = urllib.request.urlopen(deb_url).read()
+          assert hashlib.sha256(deb_data).hexdigest() == expected_sha, 'Official 0.6.5 arm64 deb SHA256 mismatch'
+          pos, members = 8, {}
+          while pos < len(deb_data):
+              hdr = deb_data[pos:pos + 60]
+              name = hdr[:16].decode().strip().rstrip('/')
+              size = int(hdr[48:58].decode().strip())
+              pos += 60
+              members[name] = deb_data[pos:pos + size]
+              pos += size + (size % 2)
+          with tarfile.open(fileobj=io.BytesIO(lzma.decompress(members['data.tar.xz']))) as tf:
+              old_bytes = tf.extractfile('./var/jb/usr/lib/encore-lite/EncoreApps16.dylib').read()
+          old_path = Path('/tmp/official_065_EncoreApps16.dylib')
+          old_path.write_bytes(old_bytes)
+          subprocess.run(['python3', 'scripts/compat_check.py', 'lost', str(old_path)], check=True)
+          PY
+
+      - name: Upload iOS 16 EncoreApps16.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: EncoreApps16-ios16
+          path: build/mobile/EncoreApps16.dylib
+          if-no-files-found: error
+
+  build-ios15:
+    name: Build iOS 15 EncoreApps16.dylib
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (opus, ldid, ipsw, numpy)
+        run: |
+          brew install opus ldid blacktop/tap/ipsw
+          echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet numpy
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Extract iOS 16.7 (20H19) and iOS 15.6 (19G71) declarations
+        run: |
+          bash scripts/ios15_baseline.sh 20H19
+          bash scripts/ios15_baseline.sh 19G71
+
+      - name: Extract iOS 15.0 (19A346) declarations
+        run: |
+          mkdir -p /tmp/ios150
+          ipsw download ipsw --device iPhone8,1 --build 19A346 --dyld --confirm --output /tmp/ios150
+          CACHE=$(find /tmp/ios150 -type f -name 'dyld_shared_cache_arm64' | head -n 1)
+          echo "Found iOS 15.0 cache: $CACHE"
+          test -f "$CACHE"
+          python3 scripts/build_ios16_tbds.py --cache "$CACHE" --out build/ios15/19A346/tbds
+          rm -rf /tmp/ios150
+
+      - name: Build EncoreApps16.dylib (iOS 15)
+        run: python3 scripts/build_lite.py --ios15 --prepared
+
+      - name: Verify iOS 15 exports and codesign
+        run: |
+          python3 - <<'PY'
+          import hashlib, subprocess
+          from pathlib import Path
+
+          lib = Path('build/ios15/19G71/compat/EncoreApps16.dylib')
+          assert lib.is_file(), 'Missing built iOS 15 EncoreApps16.dylib'
+          subprocess.run(['codesign', '--verify', '--strict', str(lib)], check=True)
+          raw = lib.read_bytes()
+          assert b'/Users/' not in raw, 'Unexpected /Users/ path leaked into iOS 15 EncoreApps16.dylib'
+          exports = set(subprocess.check_output(['nm', '-gjU', str(lib)], text=True).splitlines())
+          print(f'Total iOS 15 exports: {len(exports)}, size: {len(raw)} bytes, sha256: {hashlib.sha256(raw).hexdigest()}')
+          for sym in (
+              '_$s7SwiftUI18ListSectionSpacingVMa',
+              '_$s7SwiftUI22ToolbarDefaultItemKindV6searchACvgZ',
+              '_$sScf25isIsolatingCurrentContextSbSgyFTq',
+          ):
+              assert sym in exports, f'Missing iOS 15 symbol: {sym}'
+          for pat in ('9animation_4body', '11transaction_4body', '8StoreKit19InvalidRequestErrorV', '7SwiftUI23ToolbarItemAxisBehaviorV'):
+              assert any(pat in s for s in exports), f'No iOS 15 exported symbols matching {pat!r}'
+          PY
+
+      - name: Upload iOS 15 EncoreApps16.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: EncoreApps16-ios15
+          path: build/ios15/19G71/compat/EncoreApps16.dylib
+          if-no-files-found: error
+
+  package-debs:
+    name: Repackage .deb files (rootful / rootless / RootHide)
+    runs-on: macos-latest
+    needs: [build-ios16, build-ios15]
+    if: always() && needs.build-ios16.result == 'success'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download iOS 16 dylib
+        uses: actions/download-artifact@v4
+        with:
+          name: EncoreApps16-ios16
+          path: artifacts/ios16
+
+      - name: Download iOS 15 dylib (if built)
+        if: needs.build-ios15.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: EncoreApps16-ios15
+          path: artifacts/ios15
+
+      - name: Download and verify official 0.6.5 base packages
+        run: |
+          mkdir -p official_065
+          curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm.deb https://repo.px86.dev/debs/dev.px86.encore-lite_0.6.5_iphoneos-arm.deb
+          curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb https://repo.px86.encore-lite_0.6.5_iphoneos-arm64.deb
+          curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64e.deb https://repo.px86.encore-lite_0.6.5_iphoneos-arm64e.deb
+          shasum -a 256 -c - <<'EOF'
+          a80331d7b5187e110d2c6bc4c7d8b3f405684f196a5c1ff142d46bc1aee186f2  official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm.deb
+          a4a3f9f18be49f53db31d6202fee887821b85d0be4febfe09fffdc48b48b355c  official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb
+          a2390f23c4713cbd62238b337966de29dc70cc24e8853cb60b60c7fd1ee89ac8  official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64e.deb
+          EOF
+
+      - name: Repackage .deb files
+        run: |
+          IOS15_ARGS=()
+          if [ -f artifacts/ios15/EncoreApps16.dylib ]; then
+            IOS15_ARGS=(--ios15-dylib artifacts/ios15/EncoreApps16.dylib)
+          fi
+          python3 scripts/repackage_debs.py \
+            --official-dir official_065 \
+            --ios16-dylib artifacts/ios16/EncoreApps16.dylib \
+            "${IOS15_ARGS[@]}" \
+            --forced-txt shims/mobile/forced.txt \
+            --version "$DEB_VERSION" \
+            --out-dir dist
+
+      - name: Verify repackaged .deb files with dpkg-deb
+        run: |
+          brew install dpkg
+          dpkg --compare-versions "$DEB_VERSION" gt 0.6.5
+          dpkg --compare-versions "$DEB_VERSION" lt 0.6.6
+          for deb in dist/*.deb; do
+            echo "=== $deb ==="
+            dpkg-deb -I "$deb"
+            mkdir -p "/tmp/check_$(basename "$deb")"
+            dpkg-deb -x "$deb" "/tmp/check_$(basename "$deb")"
+          done
+          (cd dist && shasum -a 256 *.deb > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload repackaged .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: encore-lite-debs
+          path: dist/
+          if-no-files-found: error
