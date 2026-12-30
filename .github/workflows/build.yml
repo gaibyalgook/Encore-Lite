@@ -153,9 +153,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies (arm64 opus, ipsw, numpy)
+      - name: Install dependencies (arm64 opus, numpy)
         run: |
-          brew install blacktop/tap/ipsw
           if [ "$(uname -m)" = "arm64" ]; then
             brew install opus
             echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
@@ -186,13 +185,35 @@ jobs:
 
       - name: Extract iOS 15.0 (19A346) declarations
         run: |
-          mkdir -p /tmp/ios150
-          ipsw download ipsw --device iPhone8,1 --build 19A346 --dyld --confirm --output /tmp/ios150
-          CACHE=$(find /tmp/ios150 -type f -name 'dyld_shared_cache_arm64' | head -n 1)
-          echo "Found iOS 15.0 cache: $CACHE"
-          test -f "$CACHE"
-          python3 scripts/build_ios16_tbds.py --cache "$CACHE" --out build/ios15/19A346/tbds
-          rm -rf /tmp/ios150
+          set -euo pipefail
+          work=$(mktemp -d)
+          mount="$work/system"
+          cleanup() {
+            if [[ -d "$mount" ]]; then hdiutil detach "$mount" || true; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          url='https://updates.cdn-apple.com/2021FallFCS/fullrestores/002-03508/8281BE23-3E20-4CB6-AFF7-1B03CD666DB9/iPhone_4.7_15.0_19A346_Restore.ipsw'
+          digest='ec3d24e8299563bca957fb9f689b306ca0a6bb157a543e3282dd1a0c5b27372c'
+          curl --fail --location --retry 3 --silent --show-error "$url" -o "$work/os.ipsw"
+          echo "$digest  $work/os.ipsw" | shasum -a 256 -c -
+          python3 - "$work" <<'PY'
+          import pathlib, plistlib, shutil, sys, zipfile
+          work = pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(work / 'os.ipsw') as archive:
+              manifest = plistlib.loads(archive.read('BuildManifest.plist'))
+              paths = {i['Manifest']['OS']['Info']['Path'] for i in manifest['BuildIdentities']}
+              if manifest['ProductBuildVersion'] != '19A346' or len(paths) != 1:
+                  raise ValueError('Unexpected iOS 15.0 restore manifest')
+              with archive.open(paths.pop()) as src, (work / 'root.dmg').open('wb') as dst:
+                  shutil.copyfileobj(src, dst, 1024 * 1024)
+          PY
+          rm "$work/os.ipsw"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$work/root.dmg"
+          cache="$mount/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
+          test -f "$cache"
+          python3 scripts/build_ios16_tbds.py --cache "$cache" --out build/ios15/19A346/tbds
+          test -s build/ios15/19A346/tbds/UIKit.tbd
 
       - name: Build EncoreApps16.dylib (iOS 15)
         run: python3 scripts/build_lite.py --ios15 --prepared
