@@ -146,113 +146,10 @@ jobs:
           path: build/mobile/EncoreApps16.dylib
           if-no-files-found: error
 
-  build-ios15:
-    name: Build iOS 15 EncoreApps16.dylib
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install dependencies (arm64 opus, numpy)
-        run: |
-          if [ "$(uname -m)" = "arm64" ]; then
-            brew install opus
-            echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
-          else
-            git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git /tmp/opus-src
-            cmake -S /tmp/opus-src -B /tmp/opus-build \
-              -DCMAKE_OSX_ARCHITECTURES=arm64 \
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DOPUS_BUILD_SHARED_LIBRARY=OFF \
-              -DOPUS_BUILD_TESTING=OFF \
-              -DOPUS_BUILD_PROGRAMS=OFF \
-              -DCMAKE_INSTALL_PREFIX=/tmp/opus-arm64
-            cmake --build /tmp/opus-build -j4
-            cmake --install /tmp/opus-build
-            lipo -info /tmp/opus-arm64/lib/libopus.a
-            rm -rf /tmp/opus-src /tmp/opus-build
-            echo "ENCORE_OPUS_PREFIX=/tmp/opus-arm64" >> "$GITHUB_ENV"
-          fi
-          python3 -m venv .venv
-          .venv/bin/pip install --quiet numpy
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-
-      - name: Extract iOS 16.7 (20H19) and iOS 15.6 (19G71) declarations
-        run: |
-          bash scripts/ios15_baseline.sh 20H19
-          bash scripts/ios15_baseline.sh 19G71
-
-      - name: Extract iOS 15.0 (19A346) declarations
-        run: |
-          set -euo pipefail
-          work=$(mktemp -d)
-          mount="$work/system"
-          cleanup() {
-            if [[ -d "$mount" ]]; then hdiutil detach "$mount" || true; fi
-            rm -rf "$work"
-          }
-          trap cleanup EXIT
-          url='https://updates.cdn-apple.com/2021FallFCS/fullrestores/002-03508/8281BE23-3E20-4CB6-AFF7-1B03CD666DB9/iPhone_4.7_15.0_19A346_Restore.ipsw'
-          digest='ec3d24e8299563bca957fb9f689b306ca0a6bb157a543e3282dd1a0c5b27372c'
-          curl --fail --location --retry 3 --silent --show-error "$url" -o "$work/os.ipsw"
-          echo "$digest  $work/os.ipsw" | shasum -a 256 -c -
-          python3 - "$work" <<'PY'
-          import pathlib, plistlib, shutil, sys, zipfile
-          work = pathlib.Path(sys.argv[1])
-          with zipfile.ZipFile(work / 'os.ipsw') as archive:
-              manifest = plistlib.loads(archive.read('BuildManifest.plist'))
-              paths = {i['Manifest']['OS']['Info']['Path'] for i in manifest['BuildIdentities']}
-              if manifest['ProductBuildVersion'] != '19A346' or len(paths) != 1:
-                  raise ValueError('Unexpected iOS 15.0 restore manifest')
-              with archive.open(paths.pop()) as src, (work / 'root.dmg').open('wb') as dst:
-                  shutil.copyfileobj(src, dst, 1024 * 1024)
-          PY
-          rm "$work/os.ipsw"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$work/root.dmg"
-          cache="$mount/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
-          test -f "$cache"
-          python3 scripts/build_ios16_tbds.py --cache "$cache" --out build/ios15/19A346/tbds
-          test -s build/ios15/19A346/tbds/UIKit.tbd
-
-      - name: Build EncoreApps16.dylib (iOS 15)
-        run: python3 scripts/build_lite.py --ios15 --prepared
-
-      - name: Verify iOS 15 exports and codesign
-        run: |
-          python3 - <<'PY'
-          import hashlib, subprocess
-          from pathlib import Path
-
-          lib = Path('build/ios15/19G71/compat/EncoreApps16.dylib')
-          assert lib.is_file(), 'Missing built iOS 15 EncoreApps16.dylib'
-          subprocess.run(['codesign', '--verify', '--strict', str(lib)], check=True)
-          raw = lib.read_bytes()
-          assert b'/Users/' not in raw, 'Unexpected /Users/ path leaked into iOS 15 EncoreApps16.dylib'
-          exports = set(subprocess.check_output(['nm', '-gjU', str(lib)], text=True).splitlines())
-          print(f'Total iOS 15 exports: {len(exports)}, size: {len(raw)} bytes, sha256: {hashlib.sha256(raw).hexdigest()}')
-          for sym in (
-              '_$s7SwiftUI18ListSectionSpacingVMa',
-              '_$s7SwiftUI22ToolbarDefaultItemKindV6searchACvgZ',
-              '_$sScf25isIsolatingCurrentContextSbSgyFTq',
-          ):
-              assert sym in exports, f'Missing iOS 15 symbol: {sym}'
-          for pat in ('9animation_4body', '11transaction_4body', '8StoreKit19InvalidRequestErrorV', '7SwiftUI23ToolbarItemAxisBehaviorV'):
-              assert any(pat in s for s in exports), f'No iOS 15 exported symbols matching {pat!r}'
-          PY
-
-      - name: Upload iOS 15 EncoreApps16.dylib
-        uses: actions/upload-artifact@v4
-        with:
-          name: EncoreApps16-ios15
-          path: build/ios15/19G71/compat/EncoreApps16.dylib
-          if-no-files-found: error
-
   package-debs:
     name: Repackage .deb files (rootful / rootless / RootHide)
     runs-on: ubuntu-latest
-    needs: [build-ios16, build-ios15]
-    if: always() && needs.build-ios16.result == 'success'
+    needs: [build-ios16]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -262,13 +159,6 @@ jobs:
         with:
           name: EncoreApps16-ios16
           path: artifacts/ios16
-
-      - name: Download iOS 15 dylib (if built)
-        if: needs.build-ios15.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: EncoreApps16-ios15
-          path: artifacts/ios15
 
       - name: Download and verify official 0.6.5 base packages
         run: |
@@ -284,14 +174,9 @@ jobs:
 
       - name: Repackage .deb files
         run: |
-          IOS15_ARGS=()
-          if [ -f artifacts/ios15/EncoreApps16.dylib ]; then
-            IOS15_ARGS=(--ios15-dylib artifacts/ios15/EncoreApps16.dylib)
-          fi
           python3 scripts/repackage_debs.py \
             --official-dir official_065 \
             --ios16-dylib artifacts/ios16/EncoreApps16.dylib \
-            "${IOS15_ARGS[@]}" \
             --forced-txt shims/mobile/forced.txt \
             --version "$DEB_VERSION" \
             --out-dir dist
