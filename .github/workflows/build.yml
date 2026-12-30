@@ -10,9 +10,9 @@ on:
         required: false
         default: '0.6.5+pr161.183'
       runner:
-        description: 'macOS runner label (macos-26 or xcode-27)'
+        description: 'macOS runner label (macos-26-intel, macos-26, or xcode-27)'
         required: false
-        default: 'macos-26'
+        default: 'macos-26-intel'
 
 permissions:
   contents: read
@@ -23,7 +23,7 @@ env:
 jobs:
   build-ios16:
     name: Build iOS 16 EncoreApps16.dylib
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -39,10 +39,27 @@ jobs:
           swift --version
           df -h
 
-      - name: Install dependencies (opus, ldid, numpy)
+      - name: Install dependencies (arm64 opus, numpy)
         run: |
-          brew install opus ldid
-          echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install opus
+            echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
+          else
+            git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git /tmp/opus-src
+            cmake -S /tmp/opus-src -B /tmp/opus-build \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DOPUS_BUILD_SHARED_LIBRARY=OFF \
+              -DOPUS_BUILD_TESTING=OFF \
+              -DOPUS_BUILD_PROGRAMS=OFF \
+              -DCMAKE_INSTALL_PREFIX=/tmp/opus-arm64
+            cmake --build /tmp/opus-build -j4
+            cmake --install /tmp/opus-build
+            lipo -info /tmp/opus-arm64/lib/libopus.a
+            rm -rf /tmp/opus-src /tmp/opus-build
+            echo "ENCORE_OPUS_PREFIX=/tmp/opus-arm64" >> "$GITHUB_ENV"
+          fi
           python3 -m venv .venv
           .venv/bin/pip install --quiet numpy
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
@@ -131,15 +148,33 @@ jobs:
 
   build-ios15:
     name: Build iOS 15 EncoreApps16.dylib
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies (opus, ldid, ipsw, numpy)
+      - name: Install dependencies (arm64 opus, ipsw, numpy)
         run: |
-          brew install opus ldid blacktop/tap/ipsw
-          echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
+          brew install blacktop/tap/ipsw
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install opus
+            echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
+          else
+            git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git /tmp/opus-src
+            cmake -S /tmp/opus-src -B /tmp/opus-build \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DOPUS_BUILD_SHARED_LIBRARY=OFF \
+              -DOPUS_BUILD_TESTING=OFF \
+              -DOPUS_BUILD_PROGRAMS=OFF \
+              -DCMAKE_INSTALL_PREFIX=/tmp/opus-arm64
+            cmake --build /tmp/opus-build -j4
+            cmake --install /tmp/opus-build
+            lipo -info /tmp/opus-arm64/lib/libopus.a
+            rm -rf /tmp/opus-src /tmp/opus-build
+            echo "ENCORE_OPUS_PREFIX=/tmp/opus-arm64" >> "$GITHUB_ENV"
+          fi
           python3 -m venv .venv
           .venv/bin/pip install --quiet numpy
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
@@ -194,7 +229,7 @@ jobs:
 
   package-debs:
     name: Repackage .deb files (rootful / rootless / RootHide)
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     needs: [build-ios16, build-ios15]
     if: always() && needs.build-ios16.result == 'success'
     steps:
@@ -218,9 +253,9 @@ jobs:
         run: |
           mkdir -p official_065
           curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm.deb https://repo.px86.dev/debs/dev.px86.encore-lite_0.6.5_iphoneos-arm.deb
-          curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb https://repo.px86.encore-lite_0.6.5_iphoneos-arm64.deb
-          curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64e.deb https://repo.px86.encore-lite_0.6.5_iphoneos-arm64e.deb
-          shasum -a 256 -c - <<'EOF'
+          curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb https://repo.px86.dev/debs/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb
+          curl -fSL -o official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64e.deb https://repo.px86.dev/debs/dev.px86.encore-lite_0.6.5_iphoneos-arm64e.deb
+          sha256sum -c - <<'EOF'
           a80331d7b5187e110d2c6bc4c7d8b3f405684f196a5c1ff142d46bc1aee186f2  official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm.deb
           a4a3f9f18be49f53db31d6202fee887821b85d0be4febfe09fffdc48b48b355c  official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb
           a2390f23c4713cbd62238b337966de29dc70cc24e8853cb60b60c7fd1ee89ac8  official_065/dev.px86.encore-lite_0.6.5_iphoneos-arm64e.deb
@@ -242,7 +277,6 @@ jobs:
 
       - name: Verify repackaged .deb files with dpkg-deb
         run: |
-          brew install dpkg
           dpkg --compare-versions "$DEB_VERSION" gt 0.6.5
           dpkg --compare-versions "$DEB_VERSION" lt 0.6.6
           for deb in dist/*.deb; do
@@ -251,7 +285,7 @@ jobs:
             mkdir -p "/tmp/check_$(basename "$deb")"
             dpkg-deb -x "$deb" "/tmp/check_$(basename "$deb")"
           done
-          (cd dist && shasum -a 256 *.deb > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd dist && sha256sum *.deb > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Upload repackaged .deb artifacts
         uses: actions/upload-artifact@v4
