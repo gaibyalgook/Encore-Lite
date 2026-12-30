@@ -47,16 +47,36 @@ def parse_ar(data: bytes) -> dict[str, bytes]:
         if len(hdr) < 60 or hdr[58:60] != b'`\n':
             raise ValueError(f'Corrupt ar header at offset {pos}')
         name = hdr[:16].decode('ascii').strip().rstrip('/')
-        size = int(hdr[48:58].decode('ascii').strip())
+        try:
+            size = int(hdr[48:58].decode('ascii').strip())
+        except ValueError as exc:
+            raise ValueError(f'Invalid ar member size for {name!r} at offset {pos}') from exc
+        if size < 0:
+            raise ValueError(f'Negative ar member size ({size}) for {name!r} at offset {pos}')
         pos += 60
+        if pos + size > len(data):
+            raise ValueError(
+                f'Truncated ar member {name!r}: expected {size} bytes at offset {pos}, '
+                f'only {len(data) - pos} available'
+            )
+        if name in members:
+            raise ValueError(f'Duplicate ar member {name!r}')
         members[name] = data[pos:pos + size]
-        pos += size + (size % 2)
+        pos += size
+        if size % 2:
+            if pos >= len(data) or data[pos:pos + 1] != b'\n':
+                raise ValueError(f'Missing or invalid odd-size ar padding after {name!r} at offset {pos}')
+            pos += 1
     return members
 
 
 def build_ar(entries: list[tuple[str, bytes]]) -> bytes:
     out = bytearray(b'!<arch>\n')
     for name, payload in entries:
+        if len(name.encode('ascii')) > 16:
+            raise ValueError(f'ar member name exceeds 16 bytes: {name!r}')
+        if len(payload) >= 10**10:
+            raise ValueError(f'ar member payload too large for standard ar header: {name!r}')
         header = '%-16s%-12d%-6d%-6d%-8s%-10d`\n' % (name, TIME, 0, 0, '100644', len(payload))
         out.extend(header.encode('ascii'))
         out.extend(payload)
@@ -105,13 +125,28 @@ def write_tar_xz(entries: list[tuple[tarfile.TarInfo, bytes | None]]) -> bytes:
 
 def verify_deb(deb_path: Path, expected_replacements: dict[str, bytes], expected_version: str) -> None:
     ar = parse_ar(deb_path.read_bytes())
+    assert list(ar.keys()) == ['debian-binary', 'control.tar.xz', 'data.tar.xz'], (
+        f'Unexpected ar member order in {deb_path}: {list(ar.keys())}'
+    )
     assert ar.get('debian-binary') == b'2.0\n', f'Bad debian-binary in {deb_path}'
-    ctrl_entries = dict((m.name, p) for m, p in read_tar_xz(ar['control.tar.xz']) if p is not None)
-    data_entries = dict((m.name, p) for m, p in read_tar_xz(ar['data.tar.xz']) if p is not None)
+    ctrl_raw = read_tar_xz(ar['control.tar.xz'])
+    ctrl_entries = {m.name: p for m, p in ctrl_raw if p is not None}
+    ctrl_modes = {m.name: m.mode for m, p in ctrl_raw if p is not None}
+    data_entries = {m.name: p for m, p in read_tar_xz(ar['data.tar.xz']) if p is not None}
 
     control_text = ctrl_entries['./control'].decode('utf-8')
+    assert control_text.endswith('\n'), f'Missing trailing newline in control of {deb_path}'
     ver_match = re.search(r'^Version:\s*(\S+)$', control_text, re.M)
     assert ver_match and ver_match.group(1) == expected_version, f'Version mismatch in {deb_path}'
+    expected_installed_kb = sum(len(b) for b in data_entries.values()) // 1024
+    sz_match = re.search(r'^Installed-Size:\s*(\d+)$', control_text, re.M)
+    assert sz_match and int(sz_match.group(1)) == expected_installed_kb, (
+        f'Installed-Size mismatch in {deb_path}: expected {expected_installed_kb}, got {sz_match.group(1) if sz_match else None}'
+    )
+
+    for script in ('./preinst', './postinst', './prerm', './postrm'):
+        if script in ctrl_modes:
+            assert ctrl_modes[script] == 0o755, f'Bad mode {oct(ctrl_modes[script])} for {script} in {deb_path}'
 
     md5_lines = ctrl_entries['./md5sums'].decode('utf-8').splitlines()
     md5_map = {}
@@ -136,6 +171,8 @@ def repackage_one(
     replacements: dict[str, bytes],
     out_dir: Path,
 ) -> Path:
+    if not version or any(ch.isspace() for ch in version):
+        raise ValueError(f'Invalid Debian version string: {version!r}')
     ar = parse_ar(official_deb.read_bytes())
     assert ar.get('debian-binary') == b'2.0\n'
 
@@ -165,6 +202,8 @@ def repackage_one(
 
     ctrl_entries = read_tar_xz(ar['control.tar.xz'])
     new_ctrl_entries: list[tuple[tarfile.TarInfo, bytes | None]] = []
+    seen_control = False
+    seen_md5sums = False
     for info, payload in ctrl_entries:
         if info.name == './control':
             assert payload is not None
@@ -176,9 +215,13 @@ def repackage_one(
             if n_sz != 1:
                 raise ValueError(f'Expected exactly 1 Installed-Size field in {official_deb}, found {n_sz}')
             payload = text.encode('utf-8')
+            seen_control = True
         elif info.name == './md5sums':
             payload = md5sums_bytes
+            seen_md5sums = True
         new_ctrl_entries.append((info, payload))
+    if not seen_control or not seen_md5sums:
+        raise ValueError(f'Missing required control archive files in {official_deb} (control={seen_control}, md5sums={seen_md5sums})')
 
     deb_bytes = build_ar([
         ('debian-binary', b'2.0\n'),

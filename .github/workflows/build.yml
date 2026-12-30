@@ -39,27 +39,23 @@ jobs:
           swift --version
           df -h
 
-      - name: Install dependencies (arm64 opus, numpy)
+      - name: Install dependencies (arm64 A9-safe opus, numpy)
         run: |
-          if [ "$(uname -m)" = "arm64" ]; then
-            brew install opus
-            echo "ENCORE_OPUS_PREFIX=$(brew --prefix opus)" >> "$GITHUB_ENV"
-          else
-            git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git /tmp/opus-src
-            cmake -S /tmp/opus-src -B /tmp/opus-build \
-              -DCMAKE_OSX_ARCHITECTURES=arm64 \
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DOPUS_BUILD_SHARED_LIBRARY=OFF \
-              -DOPUS_BUILD_TESTING=OFF \
-              -DOPUS_BUILD_PROGRAMS=OFF \
-              -DCMAKE_INSTALL_PREFIX=/tmp/opus-arm64
-            cmake --build /tmp/opus-build -j4
-            cmake --install /tmp/opus-build
-            lipo -info /tmp/opus-arm64/lib/libopus.a
-            rm -rf /tmp/opus-src /tmp/opus-build
-            echo "ENCORE_OPUS_PREFIX=/tmp/opus-arm64" >> "$GITHUB_ENV"
-          fi
+          git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git /tmp/opus-src
+          cmake -S /tmp/opus-src -B /tmp/opus-build \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_C_FLAGS="-mcpu=apple-a9" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPUS_BUILD_SHARED_LIBRARY=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DCMAKE_INSTALL_PREFIX=/tmp/opus-arm64
+          cmake --build /tmp/opus-build -j4
+          cmake --install /tmp/opus-build
+          lipo -info /tmp/opus-arm64/lib/libopus.a
+          rm -rf /tmp/opus-src /tmp/opus-build
+          echo "ENCORE_OPUS_PREFIX=/tmp/opus-arm64" >> "$GITHUB_ENV"
           python3 -m venv .venv
           .venv/bin/pip install --quiet numpy
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
@@ -70,10 +66,11 @@ jobs:
       - name: Build EncoreApps16.dylib (iOS 16)
         run: python3 scripts/build_lite.py --prepared
 
-      - name: Verify exports, zero lost symbols, and codesign
+      - name: Verify exports, A9 instructions, companions, zero lost symbols, and codesign
         run: |
+          python3 tweak/tests/instructions.py build/mobile/EncoreApps16.dylib
           python3 - <<'PY'
-          import hashlib, io, lzma, subprocess, tarfile, urllib.request
+          import hashlib, io, lzma, subprocess, tarfile, tempfile, urllib.request
           from pathlib import Path
 
           lib = Path('build/mobile/EncoreApps16.dylib')
@@ -95,6 +92,11 @@ jobs:
               '_$s7SwiftUI18ListSectionSpacingV7defaultACvgZ',
               '_$s7SwiftUI4ViewPAAE18listSectionSpacingyQrAA04ListeF0VF',
               '_$s7SwiftUI4ViewPAAE18listSectionSpacingyQrAA04ListeF0VFQOMQ',
+              # PR #161 (animation(_:body:) & transaction(_:body:) + QOMQ)
+              '_$s7SwiftUI4ViewPAAE9animation_4bodyQrAA9AnimationVSg_qd__AA018PlaceholderContentC0VyxGXEtAaBRd__lF',
+              '_$s7SwiftUI4ViewPAAE9animation_4bodyQrAA9AnimationVSg_qd__AA018PlaceholderContentC0VyxGXEtAaBRd__lFQOMQ',
+              '_$s7SwiftUI4ViewPAAE11transaction_4bodyQryAA11TransactionVzc_qd__AA018PlaceholderContentC0VyxGXEtAaBRd__lF',
+              '_$s7SwiftUI4ViewPAAE11transaction_4bodyQryAA11TransactionVzc_qd__AA018PlaceholderContentC0VyxGXEtAaBRd__lFQOMQ',
               # PR #183 (ToolbarDefaultItemKind.search + SerialExecutor.isIsolatingCurrentContext)
               '_$s7SwiftUI22ToolbarDefaultItemKindV6searchACvgZ',
               '_$sScf25isIsolatingCurrentContextSbSgyFTq',
@@ -102,10 +104,18 @@ jobs:
           missing_exact = [s for s in required_exact if s not in exports]
           assert not missing_exact, f'Missing required exact symbols: {missing_exact}'
 
+          # Verify PR #161 real AnimatorModifiers.swift implementation replaced old stubs
+          nm_all = subprocess.check_output(['nm', '-n', str(lib)], text=True).splitlines()
+          assert any('EncorePlaced' in l for l in nm_all), 'Missing EncorePlaced from PR #161 AnimatorModifiers.swift'
+          for fn in (
+              '_$s7SwiftUI4ViewPAAE9animation_4bodyQrAA9AnimationVSg_qd__AA018PlaceholderContentC0VyxGXEtAaBRd__lF',
+              '_$s7SwiftUI4ViewPAAE11transaction_4bodyQryAA11TransactionVzc_qd__AA018PlaceholderContentC0VyxGXEtAaBRd__lF',
+          ):
+              hits = [l.split() for l in nm_all if l.endswith(' ' + fn)]
+              types = [h[1] for h in hits if len(h) >= 3]
+              assert 'T' in types and 't' in types, f'Expected both new exported (T) and hidden stub (t) for {fn}, got {types}'
+
           required_patterns = [
-              # PR #161 (animation(_:body:) & transaction(_:body:))
-              '9animation_4body',
-              '11transaction_4body',
               # PR #183 (StoreKit26 + Glass17 toolbar APIs)
               '8StoreKit19InvalidRequestErrorV',
               '7SwiftUI23ToolbarItemAxisBehaviorV',
@@ -119,7 +129,7 @@ jobs:
               assert hits, f'No exported symbols matching {pat!r}'
               print(f'  pattern {pat!r}: {len(hits)} symbol(s), e.g. {hits[0]}')
 
-          # Download official 0.6.5 arm64 deb and verify compat_check.py lost == 0
+          # Download official 0.6.5 arm64 deb and verify compat_check.py lost == 0 + companion compatibility
           deb_url = 'https://repo.px86.dev/debs/dev.px86.encore-lite_0.6.5_iphoneos-arm64.deb'
           expected_sha = 'a4a3f9f18be49f53db31d6202fee887821b85d0be4febfe09fffdc48b48b355c'
           deb_data = urllib.request.urlopen(deb_url).read()
@@ -132,11 +142,29 @@ jobs:
               pos += 60
               members[name] = deb_data[pos:pos + size]
               pos += size + (size % 2)
-          with tarfile.open(fileobj=io.BytesIO(lzma.decompress(members['data.tar.xz']))) as tf:
-              old_bytes = tf.extractfile('./var/jb/usr/lib/encore-lite/EncoreApps16.dylib').read()
-          old_path = Path('/tmp/official_065_EncoreApps16.dylib')
-          old_path.write_bytes(old_bytes)
-          subprocess.run(['python3', 'scripts/compat_check.py', 'lost', str(old_path)], check=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              tdir = Path(tmp)
+              with tarfile.open(fileobj=io.BytesIO(lzma.decompress(members['data.tar.xz']))) as tf:
+                  old_path = tdir / 'official_065_EncoreApps16.dylib'
+                  old_path.write_bytes(tf.extractfile('./var/jb/usr/lib/encore-lite/EncoreApps16.dylib').read())
+                  # Verify every official iOS 16 companion library resolves all hard imports against new EncoreApps16.dylib
+                  companions_checked = 0
+                  for m in tf.getmembers():
+                      if not m.isfile():
+                          continue
+                      if Path(m.name).parent == Path('./var/jb/usr/lib/encore-lite') and Path(m.name).name != 'EncoreApps16.dylib':
+                          comp = tdir / Path(m.name).name
+                          comp.write_bytes(tf.extractfile(m).read())
+                          nm_out = subprocess.check_output(['nm', '-m', str(comp)], text=True)
+                          needed = {l.split(' external ')[1].split()[0] for l in nm_out.splitlines()
+                                    if '(from EncoreApps16)' in l and ' weak external ' not in l}
+                          missing = needed - exports
+                          assert not missing, f'{comp.name} has unresolved hard imports from EncoreApps16: {sorted(missing)}'
+                          companions_checked += 1
+                          if needed:
+                              print(f'  companion {comp.name}: {len(needed)} hard imports resolved')
+                  assert companions_checked >= 7, f'Expected at least 7 iOS 16 companions, checked {companions_checked}'
+              subprocess.run(['python3', 'scripts/compat_check.py', 'lost', str(old_path)], check=True)
           PY
 
       - name: Upload iOS 16 EncoreApps16.dylib
@@ -184,12 +212,38 @@ jobs:
       - name: Verify repackaged .deb files with dpkg-deb
         run: |
           dpkg --compare-versions "$DEB_VERSION" gt 0.6.5
-          dpkg --compare-versions "$DEB_VERSION" lt 0.6.6
+          if [[ "$DEB_VERSION" == 0.6.5+* || "$DEB_VERSION" == 0.6.5~* ]]; then
+            dpkg --compare-versions "$DEB_VERSION" lt 0.6.6
+          fi
+          expected_dylib_sha=$(sha256sum artifacts/ios16/EncoreApps16.dylib | awk '{print $1}')
+          expected_forced_sha=$(sha256sum shims/mobile/forced.txt | awk '{print $1}')
           for deb in dist/*.deb; do
             echo "=== $deb ==="
             dpkg-deb -I "$deb"
-            mkdir -p "/tmp/check_$(basename "$deb")"
-            dpkg-deb -x "$deb" "/tmp/check_$(basename "$deb")"
+            check_dir="/tmp/check_$(basename "$deb")"
+            rm -rf "$check_dir"
+            dpkg-deb -R "$deb" "$check_dir"
+            case "$deb" in
+              *_iphoneos-arm.deb)
+                dylib_path="$check_dir/usr/lib/EncoreApps16.dylib"
+                forced_path="$check_dir/usr/share/encore-lite/forced.txt"
+                ;;
+              *_iphoneos-arm64.deb)
+                dylib_path="$check_dir/var/jb/usr/lib/encore-lite/EncoreApps16.dylib"
+                forced_path="$check_dir/var/jb/usr/share/encore-lite/forced.txt"
+                ;;
+              *_iphoneos-arm64e.deb)
+                dylib_path="$check_dir/usr/lib/encore-lite/EncoreApps16.dylib"
+                forced_path="$check_dir/usr/share/encore-lite/forced.txt"
+                ;;
+              *)
+                echo "Unexpected deb filename: $deb" >&2
+                exit 1
+                ;;
+            esac
+            test "$(sha256sum "$dylib_path" | awk '{print $1}')" = "$expected_dylib_sha"
+            test "$(sha256sum "$forced_path" | awk '{print $1}')" = "$expected_forced_sha"
+            grep -Fq '_$s7SwiftUI18ListSectionSpacingVMa' "$forced_path"
           done
           (cd dist && sha256sum *.deb > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
